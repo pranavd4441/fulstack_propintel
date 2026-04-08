@@ -1,0 +1,688 @@
+"""
+modules/scraper/bhulekh_scraper.py
+
+Bhulekh (7/12) scraper — Maharashtra land records.
+Site: https://bhulekh.mahabhumi.gov.in
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+MANUAL CAPTCHA — TWO-PHASE SESSION DESIGN
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+The Bhulekh site requires a human-readable CAPTCHA before it returns
+the 7/12 extract.  Since OCR cannot reliably solve it, we use a
+two-phase flow:
+
+  PHASE 1  — start_712_session()
+  ─────────────────────────────
+  • Opens the site headlessly
+  • Selects district → taluka → village
+  • Enters the survey number
+  • Screenshots the CAPTCHA image
+  • Returns the CAPTCHA image as base64 + a session_id
+  • The browser instance stays alive (parked in SESSION_STORE)
+
+  PHASE 2  — submit_712_captcha()
+  ────────────────────────────────
+  • Client receives the base64 CAPTCHA image, displays it to the user
+  • User reads and types the CAPTCHA answer
+  • Client POSTs the answer back with the same session_id
+  • We resume the parked driver, fill the CAPTCHA, click search
+  • Scrape and return the 7/12 extract
+  • Driver is quit and session is cleaned up
+
+API flow from the client's perspective
+───────────────────────────────────────
+  POST /api/v1/process/
+    { "module": "scraper", "action": "start_712_session",
+      "params": { "district": "1", "taluka": "5", "village": "23",
+                  "survey_number": "123/1A" } }
+
+  ← { "status": "captcha_required",
+       "session_id": "abc123",
+       "captcha_image_b64": "iVBORw0KGgo...",
+       "captcha_image_type": "image/png" }
+
+  User reads the image and types the CAPTCHA answer.
+
+  POST /api/v1/process/
+    { "module": "scraper", "action": "submit_712_captcha",
+      "params": { "session_id": "abc123", "captcha_answer": "X7K9" } }
+
+  ← { "status": "scraped", "raw_extract": { ... } }
+     OR { "status": "captcha_wrong", "session_id": "abc123",
+           "captcha_image_b64": "..." }  ← new image, try again
+
+Public API
+──────────
+    start_712_session(params)   → phase 1
+    submit_712_captcha(params)  → phase 2
+
+    get_districts(params)       → list all districts (headless, no CAPTCHA)
+    get_talukas(params)         → list talukas for a district
+    get_villages(params)        → list villages for district + taluka
+"""
+from __future__ import annotations
+
+import base64
+import logging
+import threading
+import time
+import uuid
+from dataclasses import dataclass, field
+from typing import Optional
+
+from selenium.webdriver.common.by import By
+from selenium.webdriver.support import expected_conditions as EC
+from selenium.webdriver.support.ui import Select, WebDriverWait
+
+from core.exceptions import ScraperError
+from modules.scraper.driver import build_driver, quit_driver
+
+logger = logging.getLogger("propintel.scraper.bhulekh")
+
+BASE_URL = "https://bhulekh.mahabhumi.gov.in"
+
+# ── Element IDs (verify against live site with DevTools if broken) ─────────────
+_IDS = {
+    "district":       "ContentPlaceHolder1_ddlMainDist",
+    "taluka":         "ContentPlaceHolder1_ddlTalForAll",
+    "village":        "ContentPlaceHolder1_ddlVillForAll",
+    "survey_input":   "ContentPlaceHolder1_txtSurveyNo",   # or txtGatNo
+    "captcha_image":  "ContentPlaceHolder1_imgCaptcha",
+    "captcha_input":  "ContentPlaceHolder1_txtcaptcha",
+    "search_btn":     "ContentPlaceHolder1_btnSearch_7_12",
+    "result_panel":   "ContentPlaceHolder1_GridView712",    # or pnlResult / divResult
+}
+
+# Session TTL: if the user takes longer than this to respond, we kill the driver
+_SESSION_TTL_SECONDS = 300   # 5 minutes
+
+
+# ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+# Session store — keeps parked Selenium drivers alive between phases
+# ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+@dataclass
+class _BhulekhSession:
+    session_id:    str
+    driver:        object          # webdriver.Chrome
+    district_opts: list[dict]
+    taluka_opts:   list[dict]
+    village_opts:  list[dict]
+    district_val:  str
+    taluka_val:    str
+    village_val:   str
+    survey_number: str
+    created_at:    float = field(default_factory=time.monotonic)
+    attempts:      int   = 0       # CAPTCHA attempts so far
+
+
+class _SessionStore:
+    """
+    Thread-safe in-process store for parked browser sessions.
+
+    In production with multiple workers you would back this with Redis
+    (store the session_id → serialised browser cookies + URL, then
+    restore into a new driver).  For a single-worker deployment this
+    in-memory store is sufficient.
+    """
+
+    def __init__(self):
+        self._store: dict[str, _BhulekhSession] = {}
+        self._lock  = threading.Lock()
+
+    def put(self, session: _BhulekhSession) -> None:
+        with self._lock:
+            self._store[session.session_id] = session
+
+    def get(self, session_id: str) -> Optional[_BhulekhSession]:
+        with self._lock:
+            return self._store.get(session_id)
+
+    def delete(self, session_id: str) -> Optional[_BhulekhSession]:
+        with self._lock:
+            return self._store.pop(session_id, None)
+
+    def expire_old(self) -> None:
+        """Remove sessions older than _SESSION_TTL_SECONDS and quit their drivers."""
+        now = time.monotonic()
+        with self._lock:
+            dead = [
+                sid for sid, s in self._store.items()
+                if now - s.created_at > _SESSION_TTL_SECONDS
+            ]
+        for sid in dead:
+            session = self.delete(sid)
+            if session:
+                logger.info("Expiring stale Bhulekh session: %s", sid)
+                quit_driver(session.driver)
+
+
+SESSION_STORE = _SessionStore()
+
+
+# ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+# Public API — Phase 1
+# ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+def start_712_session(params: dict) -> dict:
+    """
+    Phase 1: Automate everything up to the CAPTCHA, then pause.
+
+    Returns the CAPTCHA image as base64 so the frontend can display it.
+    The browser stays alive under session_id.
+
+    Required params: district, taluka, village, survey_number
+    """
+    SESSION_STORE.expire_old()   # clean up stale sessions on each new request
+
+    required = ["district", "taluka", "village", "survey_number"]
+    missing = [k for k in required if not params.get(k)]
+    if missing:
+        raise ScraperError(f"Missing params for start_712_session: {missing}")
+
+    district_val  = str(params["district"])
+    taluka_val    = str(params["taluka"])
+    village_val   = str(params["village"])
+    survey_number = str(params["survey_number"]).strip()
+
+    logger.info(
+        "start_712_session: district=%s taluka=%s village=%s survey=%s",
+        district_val, taluka_val, village_val, survey_number,
+    )
+
+    # Always headless for phase 1 — user never sees this
+    driver = build_driver(headless=True)
+
+    try:
+        _open_site(driver)
+
+        # ── Collect options + cascade selects ─────────────────────────────────
+        district_opts = _get_options(driver, _IDS["district"])
+        _select_value(driver, _IDS["district"], district_val)
+        _wait_for_options(driver, _IDS["taluka"])
+        taluka_opts = _get_options(driver, _IDS["taluka"])
+
+        _select_value(driver, _IDS["taluka"], taluka_val)
+        _wait_for_options(driver, _IDS["village"])
+        village_opts = _get_options(driver, _IDS["village"])
+
+        _select_value(driver, _IDS["village"], village_val)
+        time.sleep(2)   # let village selection settle
+
+        # ── Fill survey number ────────────────────────────────────────────────
+        survey_el = _find_visible(driver, [
+            _IDS["survey_input"],
+            "ContentPlaceHolder1_txtGatNo",
+        ])
+        if survey_el is None:
+            quit_driver(driver)
+            raise ScraperError(
+                "Survey number input not found after village selection. "
+                "The Bhulekh page structure may have changed."
+            )
+        survey_el.clear()
+        survey_el.send_keys(survey_number)
+        time.sleep(0.5)
+
+        # ── Screenshot the CAPTCHA ────────────────────────────────────────────
+        captcha_b64, captcha_type = _screenshot_captcha(driver)
+        if captcha_b64 is None:
+            # No CAPTCHA on this page (rare) — try submitting directly
+            quit_driver(driver)
+            return _attempt_direct_submit_no_captcha(
+                district_val, taluka_val, village_val, survey_number,
+                district_opts, taluka_opts, village_opts,
+            )
+
+        # ── Park the session ──────────────────────────────────────────────────
+        session_id = uuid.uuid4().hex[:12]
+        session = _BhulekhSession(
+            session_id    = session_id,
+            driver        = driver,
+            district_opts = district_opts,
+            taluka_opts   = taluka_opts,
+            village_opts  = village_opts,
+            district_val  = district_val,
+            taluka_val    = taluka_val,
+            village_val   = village_val,
+            survey_number = survey_number,
+        )
+        SESSION_STORE.put(session)
+        logger.info("Bhulekh session parked: %s", session_id)
+
+        return {
+            "status":              "captcha_required",
+            "session_id":          session_id,
+            "captcha_image_b64":   captcha_b64,
+            "captcha_image_type":  captcha_type,
+            "message":             "Please read the CAPTCHA image and submit the answer.",
+            "selected_inputs": {
+                "district":      district_val,
+                "district_name": _resolve_name(district_opts, district_val),
+                "taluka":        taluka_val,
+                "taluka_name":   _resolve_name(taluka_opts, taluka_val),
+                "village":       village_val,
+                "village_name":  _resolve_name(village_opts, village_val),
+                "survey_number": survey_number,
+            },
+        }
+
+    except ScraperError:
+        quit_driver(driver)
+        raise
+    except Exception as exc:
+        quit_driver(driver)
+        logger.exception("start_712_session failed: %s", exc)
+        raise ScraperError(f"Bhulekh session start failed: {exc}") from exc
+
+
+# ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+# Public API — Phase 2
+# ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+def submit_712_captcha(params: dict) -> dict:
+    """
+    Phase 2: Resume a parked session, fill the CAPTCHA, scrape the extract.
+
+    Required params: session_id, captcha_answer
+
+    Returns
+    -------
+    On success:
+        { "status": "scraped", "raw_extract": {...}, "selected_inputs": {...} }
+    On wrong CAPTCHA (site shows new image):
+        { "status": "captcha_wrong", "session_id": "...",
+          "captcha_image_b64": "...", "captcha_image_type": "..." }
+    """
+    session_id     = str(params.get("session_id", "")).strip()
+    captcha_answer = str(params.get("captcha_answer", "")).strip().upper()
+
+    if not session_id:
+        raise ScraperError("'session_id' is required for submit_712_captcha")
+    if not captcha_answer:
+        raise ScraperError("'captcha_answer' is required for submit_712_captcha")
+
+    session = SESSION_STORE.get(session_id)
+    if session is None:
+        raise ScraperError(
+            f"Session '{session_id}' not found or expired. "
+            f"Please call start_712_session again to get a fresh CAPTCHA."
+        )
+
+    # Guard against brute-force: max 5 attempts per session
+    session.attempts += 1
+    if session.attempts > 5:
+        _cleanup_session(session_id)
+        raise ScraperError("Too many CAPTCHA attempts. Please start a new session.")
+
+    driver = session.driver
+    logger.info(
+        "submit_712_captcha: session=%s attempt=%d answer=%s",
+        session_id, session.attempts, captcha_answer,
+    )
+
+    try:
+        # ── Fill the CAPTCHA input ────────────────────────────────────────────
+        captcha_input = _find_visible(driver, [_IDS["captcha_input"]])
+        if captcha_input is None:
+            raise ScraperError(
+                "CAPTCHA input field not found. The session may have expired in the browser."
+            )
+        captcha_input.clear()
+        captcha_input.send_keys(captcha_answer)
+        time.sleep(0.3)
+
+        # ── Click search ──────────────────────────────────────────────────────
+        search_btn = _find_visible(driver, [
+            _IDS["search_btn"],
+            "ContentPlaceHolder1_btnSearch",
+            "ContentPlaceHolder1_btnGo",
+        ])
+        if search_btn is None:
+            raise ScraperError("Search button not found.")
+        search_btn.click()
+        logger.debug("Search button clicked for session %s", session_id)
+
+        # ── Wait for page response ────────────────────────────────────────────
+        time.sleep(3)
+
+        # ── Check if CAPTCHA was wrong (site refreshes with a new CAPTCHA) ────
+        new_captcha_b64, new_captcha_type = _screenshot_captcha(driver)
+        if new_captcha_b64 is not None:
+            # A CAPTCHA is still showing — it means the answer was wrong
+            # OR the site refreshed it after a correct answer on some versions.
+            # We check whether the result is also present to distinguish.
+            result_text = _scrape_result_text(driver)
+            if result_text:
+                # Got both CAPTCHA and result — result wins
+                _cleanup_session(session_id)
+                return _build_success(result_text, session)
+
+            # No result + still CAPTCHA → answer was wrong
+            logger.info("CAPTCHA rejected for session %s", session_id)
+            return {
+                "status":             "captcha_wrong",
+                "session_id":         session_id,
+                "captcha_image_b64":  new_captcha_b64,
+                "captcha_image_type": new_captcha_type,
+                "message":            "Wrong CAPTCHA. Please try again with the new image.",
+                "attempts_remaining": max(0, 5 - session.attempts),
+            }
+
+        # ── No CAPTCHA visible — look for result ──────────────────────────────
+        result_text = _scrape_result_text(driver)
+        _cleanup_session(session_id)
+
+        if result_text:
+            return _build_success(result_text, session)
+
+        # Page changed but we couldn't find the result panel
+        raise ScraperError(
+            "Search submitted but result panel not found. "
+            "The Bhulekh page structure may have changed — check the element IDs in _IDS."
+        )
+
+    except ScraperError:
+        _cleanup_session(session_id)
+        raise
+    except Exception as exc:
+        _cleanup_session(session_id)
+        logger.exception("submit_712_captcha failed: %s", exc)
+        raise ScraperError(f"CAPTCHA submission failed: {exc}") from exc
+
+
+# ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+# Public API — Dropdown helpers (headless, no CAPTCHA)
+# ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+def get_districts(params: dict) -> dict:
+    """Return all districts from the Bhulekh site. No auth or CAPTCHA needed."""
+    from modules.scraper.driver import managed_driver
+    logger.info("get_districts called")
+    with managed_driver() as driver:
+        try:
+            _open_site(driver)
+            return {"districts": _get_options(driver, _IDS["district"])}
+        except Exception as exc:
+            raise ScraperError(f"Could not load districts: {exc}") from exc
+
+
+def get_talukas(params: dict) -> dict:
+    """Return talukas for a district. Required params: district"""
+    from modules.scraper.driver import managed_driver
+    district_val = str(params.get("district", "")).strip()
+    if not district_val:
+        raise ScraperError("'district' param is required for get_talukas")
+
+    with managed_driver() as driver:
+        try:
+            _open_site(driver)
+            _select_value(driver, _IDS["district"], district_val)
+            _wait_for_options(driver, _IDS["taluka"])
+            return {"district": district_val, "talukas": _get_options(driver, _IDS["taluka"])}
+        except ScraperError:
+            raise
+        except Exception as exc:
+            raise ScraperError(f"Could not load talukas: {exc}") from exc
+
+
+def get_villages(params: dict) -> dict:
+    """Return villages for a district + taluka. Required params: district, taluka"""
+    from modules.scraper.driver import managed_driver
+    district_val = str(params.get("district", "")).strip()
+    taluka_val   = str(params.get("taluka", "")).strip()
+    if not district_val or not taluka_val:
+        raise ScraperError("'district' and 'taluka' are required for get_villages")
+
+    with managed_driver() as driver:
+        try:
+            _open_site(driver)
+            _select_value(driver, _IDS["district"], district_val)
+            _wait_for_options(driver, _IDS["taluka"])
+            _select_value(driver, _IDS["taluka"], taluka_val)
+            _wait_for_options(driver, _IDS["village"])
+            return {
+                "district": district_val,
+                "taluka":   taluka_val,
+                "villages": _get_options(driver, _IDS["village"]),
+            }
+        except ScraperError:
+            raise
+        except Exception as exc:
+            raise ScraperError(f"Could not load villages: {exc}") from exc
+
+
+# Backwards-compatible alias — used in tests and legacy calls
+def fetch_712(params: dict) -> dict:
+    """
+    Legacy single-call wrapper.
+
+    Runs phase 1 and returns `captcha_required` for the client to handle.
+    For the full two-phase flow call start_712_session + submit_712_captcha.
+    """
+    return start_712_session(params)
+
+
+# ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+# Internal Selenium helpers
+# ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+def _open_site(driver, max_retries: int = 3) -> None:
+    """Navigate to Bhulekh and wait for the district dropdown."""
+    last_exc = None
+    for attempt in range(1, max_retries + 1):
+        try:
+            logger.debug("Opening Bhulekh attempt %d/%d", attempt, max_retries)
+            driver.get(BASE_URL)
+            WebDriverWait(driver, 30).until(
+                EC.presence_of_element_located((By.TAG_NAME, "body"))
+            )
+            WebDriverWait(driver, 30).until(
+                EC.presence_of_element_located((By.ID, _IDS["district"]))
+            )
+            time.sleep(2)
+            return
+        except Exception as exc:
+            last_exc = exc
+            logger.warning("Open site attempt %d failed: %s", attempt, exc)
+            try:
+                driver.execute_script("window.stop();")
+            except Exception:
+                pass
+            time.sleep(3)
+
+    raise ScraperError(f"Could not open Bhulekh after {max_retries} attempts: {last_exc}")
+
+
+def _get_options(driver, element_id: str) -> list[dict]:
+    """Return [{text, value}] for all non-placeholder options in a <select>."""
+    select = Select(driver.find_element(By.ID, element_id))
+    return [
+        {"text": opt.text.strip(), "value": (opt.get_attribute("value") or "").strip()}
+        for opt in select.options
+        if (opt.get_attribute("value") or "").strip() not in ("", "0")
+        and (opt.text or "").strip()
+    ]
+
+
+def _select_value(driver, element_id: str, value: str, settle: float = 3.0) -> None:
+    try:
+        Select(driver.find_element(By.ID, element_id)).select_by_value(value)
+    except Exception as exc:
+        raise ScraperError(
+            f"Could not select '{value}' in '{element_id}': {exc}"
+        ) from exc
+    time.sleep(settle)
+
+
+def _wait_for_options(driver, element_id: str, min_options: int = 2, timeout: int = 20) -> None:
+    """Poll until the dropdown has at least `min_options` valid entries."""
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        try:
+            select = Select(driver.find_element(By.ID, element_id))
+            valid = [
+                o for o in select.options
+                if (o.get_attribute("value") or "").strip() not in ("", "0")
+            ]
+            if len(valid) >= min_options:
+                return
+        except Exception:
+            pass
+        time.sleep(1)
+
+    raise ScraperError(
+        f"Dropdown '{element_id}' did not populate within {timeout}s."
+    )
+
+
+def _find_visible(driver, element_ids: list[str]):
+    """Return the first visible element from a list of IDs, or None."""
+    for eid in element_ids:
+        try:
+            el = driver.find_element(By.ID, eid)
+            if el.is_displayed():
+                return el
+        except Exception:
+            continue
+    return None
+
+
+def _screenshot_captcha(driver) -> tuple[Optional[str], str]:
+    """
+    Screenshot the CAPTCHA image element and return (base64_string, mime_type).
+    Returns (None, "") if no CAPTCHA element is visible.
+    """
+    try:
+        captcha_img = driver.find_element(By.ID, _IDS["captcha_image"])
+        if not captcha_img.is_displayed():
+            return None, ""
+
+        png_bytes = captcha_img.screenshot_as_png
+        b64 = base64.b64encode(png_bytes).decode("utf-8")
+        logger.debug("CAPTCHA screenshotted: %d bytes", len(png_bytes))
+        return b64, "image/png"
+
+    except Exception as exc:
+        logger.debug("CAPTCHA element not found or not visible: %s", exc)
+        return None, ""
+
+
+def _scrape_result_text(driver) -> Optional[str]:
+    """
+    Try to find and return the text of the 7/12 result panel.
+    Returns None if not found or empty.
+    """
+    result_ids = [
+        _IDS["result_panel"],
+        "ContentPlaceHolder1_pnlResult",
+        "ContentPlaceHolder1_divResult",
+    ]
+    for rid in result_ids:
+        try:
+            WebDriverWait(driver, 10).until(
+                EC.presence_of_element_located((By.ID, rid))
+            )
+            text = driver.find_element(By.ID, rid).text.strip()
+            if text:
+                logger.info("Result found in element '%s': %d chars", rid, len(text))
+                return text
+        except Exception:
+            continue
+    return None
+
+
+def _resolve_name(options: list[dict], value: str) -> str:
+    for opt in options:
+        if opt["value"] == value:
+            return opt["text"]
+    return value
+
+
+def _cleanup_session(session_id: str) -> None:
+    """Remove and quit a session regardless of its state."""
+    session = SESSION_STORE.delete(session_id)
+    if session:
+        quit_driver(session.driver)
+        logger.info("Session cleaned up: %s", session_id)
+
+
+def _build_success(result_text: str, session: _BhulekhSession) -> dict:
+    """Build the success response dict after a successful scrape."""
+    return {
+        "status": "scraped",
+        "raw_extract": {"text": result_text},
+        "selected_inputs": {
+            "district":      session.district_val,
+            "district_name": _resolve_name(session.district_opts, session.district_val),
+            "taluka":        session.taluka_val,
+            "taluka_name":   _resolve_name(session.taluka_opts, session.taluka_val),
+            "village":       session.village_val,
+            "village_name":  _resolve_name(session.village_opts, session.village_val),
+            "survey_number": session.survey_number,
+        },
+        "available_options": {
+            "districts": session.district_opts,
+            "talukas":   session.taluka_opts,
+            "villages":  session.village_opts,
+        },
+    }
+
+
+def _attempt_direct_submit_no_captcha(
+    district_val, taluka_val, village_val, survey_number,
+    district_opts, taluka_opts, village_opts,
+) -> dict:
+    """
+    Fallback for the rare case where no CAPTCHA appears.
+    Opens a fresh driver, runs the full flow without CAPTCHA, and returns.
+    """
+    from modules.scraper.driver import managed_driver
+    logger.info("No CAPTCHA detected — attempting direct submit")
+
+    with managed_driver() as driver:
+        _open_site(driver)
+        _select_value(driver, _IDS["district"], district_val)
+        _wait_for_options(driver, _IDS["taluka"])
+        _select_value(driver, _IDS["taluka"], taluka_val)
+        _wait_for_options(driver, _IDS["village"])
+        _select_value(driver, _IDS["village"], village_val)
+        time.sleep(2)
+
+        survey_el = _find_visible(driver, [_IDS["survey_input"], "ContentPlaceHolder1_txtGatNo"])
+        if survey_el:
+            survey_el.clear()
+            survey_el.send_keys(survey_number)
+            time.sleep(0.5)
+
+        btn = _find_visible(driver, [_IDS["search_btn"], "ContentPlaceHolder1_btnSearch"])
+        if btn:
+            btn.click()
+            time.sleep(3)
+
+        result_text = _scrape_result_text(driver)
+
+    if result_text:
+        return {
+            "status": "scraped",
+            "raw_extract": {"text": result_text},
+            "selected_inputs": {
+                "district":      district_val,
+                "district_name": _resolve_name(district_opts, district_val),
+                "taluka":        taluka_val,
+                "taluka_name":   _resolve_name(taluka_opts, taluka_val),
+                "village":       village_val,
+                "village_name":  _resolve_name(village_opts, village_val),
+                "survey_number": survey_number,
+            },
+        }
+
+    return {
+        "status":   "dropdown_only",
+        "message":  "No CAPTCHA found and no result returned — manual verification needed.",
+        "selected_inputs": {
+            "district": district_val, "taluka": taluka_val,
+            "village": village_val, "survey_number": survey_number,
+        },
+    }

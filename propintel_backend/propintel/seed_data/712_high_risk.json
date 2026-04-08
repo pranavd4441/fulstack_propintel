@@ -1,0 +1,20 @@
+{
+  "_comment": "High-risk land record — multiple flags for testing CRITICAL scoring",
+  "owner_name": "",
+  "owners": ["Unknown Owner A", "Unknown Owner B", "Unknown Owner C"],
+  "survey_number": "456/2B",
+  "village_name": "Wagholi",
+  "taluka_name": "Haveli",
+  "district_name": "Pune",
+  "total_area_acres": 1.2,
+  "stated_area_sqft": 90000,
+  "recorded_area_sqft": 52272,
+  "land_type": "NA plot",
+  "encumbrance": true,
+  "litigation_pending": true,
+  "igr_record_available": false,
+  "government_acquisition": true,
+  "months_since_last_transfer": 2,
+  "khata_number": null,
+  "mutation_entries": ["Mutation pending since 2021"]
+}

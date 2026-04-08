@@ -1,0 +1,20 @@
+{
+  "_comment": "Sample 7/12 (Satbara) land record for risk engine testing",
+  "owner_name": "Ramesh Dattatray Patil",
+  "owners": ["Ramesh Dattatray Patil"],
+  "survey_number": "123/1A",
+  "village_name": "Nanded",
+  "taluka_name": "Haveli",
+  "district_name": "Pune",
+  "total_area_acres": 2.5,
+  "stated_area_sqft": 108900,
+  "recorded_area_sqft": 108900,
+  "land_type": "agricultural",
+  "encumbrance": false,
+  "litigation_pending": false,
+  "igr_record_available": true,
+  "government_acquisition": false,
+  "months_since_last_transfer": 36,
+  "khata_number": "KH-456",
+  "mutation_entries": []
+}
